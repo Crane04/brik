@@ -1,0 +1,330 @@
+name: Ferome Expo Android Build
+
+"on":
+  workflow_dispatch:
+    inputs:
+      project_url:
+        required: true
+        type: string
+      app_identifier:
+        required: true
+        type: string
+      output_format:
+        description: aab (Google Play) or apk (direct install)
+        required: false
+        type: string
+        default: aab
+      build_id:
+        required: true
+        type: string
+      build_number:
+        required: true
+        type: string
+      callback_url:
+        required: true
+        type: string
+      upload_url:
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Notify Ferome started
+        run: |
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$(printf '{"build_id":"%s","status":"started","run_id":"%s"}' "$BUILD_ID" "$GITHUB_RUN_ID")"
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          BUILD_ID: ${{ inputs.build_id }}
+
+      - name: Check output format
+        run: |
+          case "$OUTPUT_FORMAT" in
+            aab|apk) ;;
+            *) echo "output_format must be aab or apk, got: $OUTPUT_FORMAT"; exit 1 ;;
+          esac
+        env:
+          OUTPUT_FORMAT: ${{ inputs.output_format }}
+
+      - name: Download project
+        run: |
+          curl -L "${{ inputs.project_url }}" -o project.zip
+          unzip -q project.zip -d project
+
+      - name: Load Ferome environment variables
+        run: |
+          UPLOAD_URL="${{ inputs.upload_url }}"
+          BASE_URL=$(echo "$UPLOAD_URL" | sed -E 's#(https?://[^/]+).*#\1#')
+          curl -f -sS "$BASE_URL/webhook/env?buildId=${{ inputs.build_id }}" -o "$RUNNER_TEMP/ferome_env.json"
+          node <<'FEROME_JS'
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const data = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_env.json", "utf8"));
+          const variables = data.variables || [];
+
+          for (const variable of variables) {
+            if (!variable.secret) continue;
+            for (const line of String(variable.value).split(/\r?\n/)) {
+              if (line.trim()) console.log("::add-mask::" + line);
+            }
+          }
+
+          // Plain values as-is. Anything else in single quotes, or backticks if it has
+          // a single quote (dotenv takes both literally), or double quotes with escaped
+          // newlines for multi-line values.
+          function quote(value) {
+            if (/^[A-Za-z0-9_.\/:@+,=-]*$/.test(value)) return value;
+            if (!/[\r\n]/.test(value)) {
+              if (!value.includes("'")) return "'" + value + "'";
+              if (!value.includes("\x60")) return "\x60" + value + "\x60";
+            }
+            return '"' + value.replace(/"/g, '\\"').replace(/\r?\n/g, "\\n") + '"';
+          }
+
+          if (variables.length > 0) {
+            fs.writeFileSync("project/.env", variables.map((v) => v.key + "=" + quote(v.value)).join("\n") + "\n");
+          }
+
+          let exported = "FEROME_ENV_PROFILE=" + (data.profile || "") + "\n";
+          for (const variable of variables) {
+            const delimiter = "FEROME_EOF_" + crypto.randomBytes(8).toString("hex");
+            exported += variable.key + "<<" + delimiter + "\n" + variable.value + "\n" + delimiter + "\n";
+          }
+          fs.appendFileSync(process.env.GITHUB_ENV, exported);
+
+          console.log("Env profile: " + (data.profile || "none") + ", " + variables.length + " variable(s)");
+          FEROME_JS
+
+      - name: Set versionCode and package
+        working-directory: project
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = "app.json";
+            const json = JSON.parse(fs.readFileSync(path, "utf8"));
+            json.expo ||= {};
+            json.expo.android ||= {};
+            json.expo.android.versionCode = Number(process.env.BUILD_NUMBER);
+            // eas build stops to ask for a package name when there is none.
+            json.expo.android.package ||= process.env.APP_IDENTIFIER;
+            fs.writeFileSync(path, JSON.stringify(json, null, 2));
+          '
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          APP_IDENTIFIER: ${{ inputs.app_identifier }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache node modules
+        uses: actions/cache@v4
+        with:
+          path: project/node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('project/package-lock.json', 'project/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
+
+      - name: Install dependencies
+        working-directory: project
+        run: npm ci || npm install
+
+      - name: Install Expo tooling
+        run: npm install -g eas-cli
+
+      - name: Configure Ferome updates
+        working-directory: project
+        run: |
+          if [ ! -f node_modules/expo-updates/package.json ]; then
+            echo "expo-updates isn't installed, so this build won't receive over-the-air updates. To turn them on: npx expo install expo-updates"
+            exit 0
+          fi
+          UPLOAD_URL="${{ inputs.upload_url }}"
+          BASE_URL=$(echo "$UPLOAD_URL" | sed -E 's#(https?://[^/]+).*#\1#')
+          curl -f -sS "$BASE_URL/webhook/updates-config?buildId=${{ inputs.build_id }}" -o "$RUNNER_TEMP/ferome_updates.json"
+          node <<'FEROME_JS'
+          const fs = require("fs");
+          const config = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_updates.json", "utf8"));
+          const json = JSON.parse(fs.readFileSync("app.json", "utf8"));
+          json.expo ||= {};
+          const updates = json.expo.updates || {};
+
+          if (updates.enabled === false) {
+            console.log("expo.updates.enabled is false in app.json, so this build won't check for updates.");
+            process.exit(0);
+          }
+          if (updates.url && new URL(updates.url).origin !== new URL(config.url).origin) {
+            console.log("app.json sends updates to " + updates.url + ", so this build won't get Ferome updates. Remove expo.updates.url to use Ferome updates.");
+            process.exit(0);
+          }
+
+          json.expo.runtimeVersion ||= { policy: "appVersion" };
+          fs.writeFileSync("ferome-updates-certificate.pem", config.certificatePem);
+          json.expo.updates = {
+            ...updates,
+            enabled: true,
+            url: config.url,
+            codeSigningCertificate: "./ferome-updates-certificate.pem",
+            codeSigningMetadata: config.codeSigningMetadata,
+            requestHeaders: { ...(updates.requestHeaders || {}), "expo-channel-name": config.channel },
+          };
+          fs.writeFileSync("app.json", JSON.stringify(json, null, 2));
+
+          if (fs.existsSync("ios/Podfile") || fs.existsSync("android/app/build.gradle") || fs.existsSync("android/app/build.gradle.kts")) {
+            console.log("::warning::This project has its own ios/android folders, which EAS builds as they are, so the updates settings Ferome added to app.json won't reach the app. Run npx expo prebuild and commit the result, or add the settings to the native projects yourself.");
+          }
+          console.log("Ferome updates on, channel: " + (process.env.FEROME_ENV_PROFILE || "default"));
+          FEROME_JS
+          echo "Runtime version: $(npx expo-updates runtimeversion:resolve --platform android 2>/dev/null | tail -n 1)"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Check Expo token
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "Missing EXPO_TOKEN GitHub secret. Create an Expo access token at https://expo.dev/accounts/[account]/settings/access-tokens and add it to this repo under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Configure EAS project
+        working-directory: project
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if node -e "process.exit(require('./app.json').expo?.extra?.eas?.projectId ? 0 : 1)" 2>/dev/null; then
+            echo "EAS project already configured (app.json has expo.extra.eas.projectId)."
+          else
+            echo "No EAS project linked yet — running 'eas init' to create one under this Expo account."
+            eas init --non-interactive --force
+          fi
+
+      - name: Fetch Android signing credentials
+        run: |
+          UPLOAD_URL="${{ inputs.upload_url }}"
+          BASE_URL=$(echo "$UPLOAD_URL" | sed -E 's#(https?://[^/]+).*#\1#')
+          CREDENTIALS="$RUNNER_TEMP/android_credentials.json"
+          curl -f -sS "$BASE_URL/webhook/android-credentials?buildId=${{ inputs.build_id }}" -o "$CREDENTIALS"
+
+          STORE_PASSWORD=$(jq -r .storePassword "$CREDENTIALS")
+          KEY_PASSWORD=$(jq -r .keyPassword "$CREDENTIALS")
+          echo "::add-mask::$STORE_PASSWORD"
+          echo "::add-mask::$KEY_PASSWORD"
+
+          KEYSTORE_PATH="$RUNNER_TEMP/ferome-upload.keystore"
+          jq -r .keystoreBase64 "$CREDENTIALS" | base64 --decode > "$KEYSTORE_PATH"
+          KEY_ALIAS=$(jq -r .keyAlias "$CREDENTIALS")
+          rm "$CREDENTIALS"
+
+          {
+            echo "FEROME_KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "FEROME_KEYSTORE_PASSWORD=$STORE_PASSWORD"
+            echo "FEROME_KEY_ALIAS=$KEY_ALIAS"
+            echo "FEROME_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Write EAS local credentials
+        working-directory: project
+        env:
+          OUTPUT_FORMAT: ${{ inputs.output_format }}
+        run: |
+          mkdir -p android/certs
+          cp "$FEROME_KEYSTORE_PATH" android/certs/upload.keystore
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync("credentials.json", JSON.stringify({
+              android: {
+                keystore: {
+                  keystorePath: "android/certs/upload.keystore",
+                  keystorePassword: process.env.FEROME_KEYSTORE_PASSWORD,
+                  keyAlias: process.env.FEROME_KEY_ALIAS,
+                  keyPassword: process.env.FEROME_KEY_PASSWORD,
+                },
+              },
+            }, null, 2));
+
+            const path = "eas.json";
+            const easJson = fs.existsSync(path)
+              ? JSON.parse(fs.readFileSync(path, "utf8"))
+              : { build: { production: {} } };
+            function selectEasProfile(easJson) {
+              const ferome = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_env.json", "utf8"));
+              const name = ferome.profile && easJson.build[ferome.profile] ? ferome.profile : "production";
+              easJson.build[name] ||= {};
+              const easBuild = easJson.build[name];
+              easBuild.distribution = "store";
+              delete easBuild.developmentClient;
+              easBuild.env = { ...(easBuild.env || {}), ...Object.fromEntries((ferome.variables || []).map((v) => [v.key, v.value])) };
+              fs.appendFileSync(process.env.GITHUB_ENV, "FEROME_EAS_PROFILE=" + name + "\n");
+              console.log("EAS build profile: " + name);
+              return easBuild;
+            }
+            easJson.build ||= {};
+            const easBuild = selectEasProfile(easJson);
+            easBuild.android = {
+              ...(easBuild.android || {}),
+              credentialsSource: "local",
+              buildType: process.env.OUTPUT_FORMAT === "apk" ? "apk" : "app-bundle",
+            };
+            fs.writeFileSync(path, JSON.stringify(easJson, null, 2));
+          '
+
+      - name: Initialize git repository for EAS
+        working-directory: project
+        run: |
+          git init
+          git config user.name "Ferome"
+          git config user.email "builds@ferome.local"
+          git add -A -- ':!node_modules' ':!.expo' ':!dist' ':!build'
+          # .env is usually gitignored, but the EAS build only sees what's committed here.
+          if [ -f .env ]; then git add -f .env; fi
+          if [ -f ferome-updates-certificate.pem ]; then git add -f ferome-updates-certificate.pem; fi
+          git commit -m "Ferome build snapshot" --allow-empty
+
+      - name: Build ${{ inputs.output_format }}
+        working-directory: project
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          eas build --platform android --profile "$FEROME_EAS_PROFILE" --local --non-interactive --output "../app.${{ inputs.output_format }}"
+
+      - name: Upload build to Ferome
+        run: |
+          curl -f -sS -X POST "${{ inputs.upload_url }}" -F "artifact=@app.${{ inputs.output_format }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-${{ inputs.build_id }}
+          path: app.${{ inputs.output_format }}
+
+      - name: Notify Ferome success
+        if: success()
+        run: |
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$(printf '{"build_id":"%s","status":"success","run_id":"%s"}' "$BUILD_ID" "$GITHUB_RUN_ID")"
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          BUILD_ID: ${{ inputs.build_id }}
+
+      - name: Notify Ferome failure
+        if: failure() || cancelled()
+        run: |
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$(printf '{"build_id":"%s","status":"failed","run_id":"%s"}' "$BUILD_ID" "$GITHUB_RUN_ID")"
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+          BUILD_ID: ${{ inputs.build_id }}

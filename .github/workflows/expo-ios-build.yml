@@ -24,6 +24,9 @@ name: Ferome Expo iOS Build
       build_id:
         required: true
         type: string
+      build_number:
+        required: true
+        type: string
       callback_url:
         required: true
         type: string
@@ -55,10 +58,77 @@ jobs:
           curl -L "${{ inputs.project_url }}" -o project.zip
           unzip -q project.zip -d project
 
+      - name: Load Ferome environment variables
+        run: |
+          UPLOAD_URL="${{ inputs.upload_url }}"
+          BASE_URL=$(echo "$UPLOAD_URL" | sed -E 's#(https?://[^/]+).*#\1#')
+          curl -f -sS "$BASE_URL/webhook/env?buildId=${{ inputs.build_id }}" -o "$RUNNER_TEMP/ferome_env.json"
+          node <<'FEROME_JS'
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const data = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_env.json", "utf8"));
+          const variables = data.variables || [];
+
+          for (const variable of variables) {
+            if (!variable.secret) continue;
+            for (const line of String(variable.value).split(/\r?\n/)) {
+              if (line.trim()) console.log("::add-mask::" + line);
+            }
+          }
+
+          // Plain values as-is. Anything else in single quotes, or backticks if it has
+          // a single quote (dotenv takes both literally), or double quotes with escaped
+          // newlines for multi-line values.
+          function quote(value) {
+            if (/^[A-Za-z0-9_.\/:@+,=-]*$/.test(value)) return value;
+            if (!/[\r\n]/.test(value)) {
+              if (!value.includes("'")) return "'" + value + "'";
+              if (!value.includes("\x60")) return "\x60" + value + "\x60";
+            }
+            return '"' + value.replace(/"/g, '\\"').replace(/\r?\n/g, "\\n") + '"';
+          }
+
+          if (variables.length > 0) {
+            fs.writeFileSync("project/.env", variables.map((v) => v.key + "=" + quote(v.value)).join("\n") + "\n");
+          }
+
+          let exported = "FEROME_ENV_PROFILE=" + (data.profile || "") + "\n";
+          for (const variable of variables) {
+            const delimiter = "FEROME_EOF_" + crypto.randomBytes(8).toString("hex");
+            exported += variable.key + "<<" + delimiter + "\n" + variable.value + "\n" + delimiter + "\n";
+          }
+          fs.appendFileSync(process.env.GITHUB_ENV, exported);
+
+          console.log("Env profile: " + (data.profile || "none") + ", " + variables.length + " variable(s)");
+          FEROME_JS
+
+      - name: Set build number
+        working-directory: project
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = "app.json";
+            const json = JSON.parse(fs.readFileSync(path, "utf8"));
+            json.expo ||= {};
+            json.expo.ios ||= {};
+            json.expo.ios.buildNumber = process.env.BUILD_NUMBER;
+            fs.writeFileSync(path, JSON.stringify(json, null, 2));
+          '
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: "20"
+
+      - name: Cache node modules
+        uses: actions/cache@v4
+        with:
+          path: project/node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('project/package-lock.json', 'project/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
 
       - name: Install dependencies
         working-directory: project
@@ -66,6 +136,51 @@ jobs:
 
       - name: Install Expo tooling
         run: npm install -g eas-cli
+
+      - name: Configure Ferome updates
+        working-directory: project
+        run: |
+          if [ ! -f node_modules/expo-updates/package.json ]; then
+            echo "expo-updates isn't installed, so this build won't receive over-the-air updates. To turn them on: npx expo install expo-updates"
+            exit 0
+          fi
+          UPLOAD_URL="${{ inputs.upload_url }}"
+          BASE_URL=$(echo "$UPLOAD_URL" | sed -E 's#(https?://[^/]+).*#\1#')
+          curl -f -sS "$BASE_URL/webhook/updates-config?buildId=${{ inputs.build_id }}" -o "$RUNNER_TEMP/ferome_updates.json"
+          node <<'FEROME_JS'
+          const fs = require("fs");
+          const config = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_updates.json", "utf8"));
+          const json = JSON.parse(fs.readFileSync("app.json", "utf8"));
+          json.expo ||= {};
+          const updates = json.expo.updates || {};
+
+          if (updates.enabled === false) {
+            console.log("expo.updates.enabled is false in app.json, so this build won't check for updates.");
+            process.exit(0);
+          }
+          if (updates.url && new URL(updates.url).origin !== new URL(config.url).origin) {
+            console.log("app.json sends updates to " + updates.url + ", so this build won't get Ferome updates. Remove expo.updates.url to use Ferome updates.");
+            process.exit(0);
+          }
+
+          json.expo.runtimeVersion ||= { policy: "appVersion" };
+          fs.writeFileSync("ferome-updates-certificate.pem", config.certificatePem);
+          json.expo.updates = {
+            ...updates,
+            enabled: true,
+            url: config.url,
+            codeSigningCertificate: "./ferome-updates-certificate.pem",
+            codeSigningMetadata: config.codeSigningMetadata,
+            requestHeaders: { ...(updates.requestHeaders || {}), "expo-channel-name": config.channel },
+          };
+          fs.writeFileSync("app.json", JSON.stringify(json, null, 2));
+
+          if (fs.existsSync("ios/Podfile") || fs.existsSync("android/app/build.gradle") || fs.existsSync("android/app/build.gradle.kts")) {
+            console.log("::warning::This project has its own ios/android folders, which EAS builds as they are, so the updates settings Ferome added to app.json won't reach the app. Run npx expo prebuild and commit the result, or add the settings to the native projects yourself.");
+          }
+          console.log("Ferome updates on, channel: " + (process.env.FEROME_ENV_PROFILE || "default"));
+          FEROME_JS
+          echo "Runtime version: $(npx expo-updates runtimeversion:resolve --platform ios 2>/dev/null | tail -n 1)"
 
       - name: Write Apple API key
         run: |
@@ -151,6 +266,18 @@ jobs:
             const fs = require("fs");
             const path = "eas.json";
             const creds = JSON.parse(fs.readFileSync("/tmp/ios_credentials.json", "utf8"));
+            function selectEasProfile(easJson) {
+              const ferome = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_env.json", "utf8"));
+              const name = ferome.profile && easJson.build[ferome.profile] ? ferome.profile : "production";
+              easJson.build[name] ||= {};
+              const easBuild = easJson.build[name];
+              easBuild.distribution = "store";
+              delete easBuild.developmentClient;
+              easBuild.env = { ...(easBuild.env || {}), ...Object.fromEntries((ferome.variables || []).map((v) => [v.key, v.value])) };
+              fs.appendFileSync(process.env.GITHUB_ENV, "FEROME_EAS_PROFILE=" + name + "\n");
+              console.log("EAS build profile: " + name);
+              return easBuild;
+            }
             const easJson = fs.existsSync(path)
               ? JSON.parse(fs.readFileSync(path, "utf8"))
               : {
@@ -161,8 +288,8 @@ jobs:
                   },
                 };
             easJson.build ||= {};
-            easJson.build.production ||= {};
-            easJson.build.production.ios = { ...(easJson.build.production.ios || {}), credentialsSource: "local" };
+            const easBuild = selectEasProfile(easJson);
+            easBuild.ios = { ...(easBuild.ios || {}), credentialsSource: "local" };
 
             if (process.env.AUTO_SUBMIT === "true" && creds.ascAppId) {
               easJson.submit ||= {};
@@ -186,6 +313,9 @@ jobs:
           git config user.name "Ferome"
           git config user.email "builds@ferome.local"
           git add -A -- ':!node_modules' ':!.expo' ':!dist' ':!build'
+          # .env is usually gitignored, but the EAS build only sees what's committed here.
+          if [ -f .env ]; then git add -f .env; fi
+          if [ -f ferome-updates-certificate.pem ]; then git add -f ferome-updates-certificate.pem; fi
           git commit -m "Ferome build snapshot" --allow-empty
 
       - name: Build iOS app
@@ -196,7 +326,7 @@ jobs:
           ASC_API_KEY_ISSUER_ID: ${{ inputs.apple_issuer_id }}
           ASC_API_KEY_PATH: ../private_keys/AuthKey_${{ inputs.apple_api_key_id }}.p8
         run: |
-          eas build --platform ios --local --non-interactive --output ../app.ipa
+          eas build --platform ios --profile "$FEROME_EAS_PROFILE" --local --non-interactive --output ../app.ipa
 
       - name: Upload IPA to Ferome
         run: |

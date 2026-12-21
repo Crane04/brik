@@ -1,0 +1,224 @@
+name: Ferome Expo Update
+
+"on":
+  workflow_dispatch:
+    inputs:
+      project_url:
+        required: true
+        type: string
+      update_ids:
+        required: true
+        type: string
+      platform:
+        description: all, ios or android
+        required: false
+        type: string
+        default: all
+      callback_url:
+        required: true
+        type: string
+      upload_url:
+        required: true
+        type: string
+      env_url:
+        required: true
+        type: string
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Notify Ferome started
+        run: |
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$(printf '{"status":"started","run_id":"%s"}' "$GITHUB_RUN_ID")"
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
+
+      - name: Check platform
+        run: |
+          case "$PLATFORM" in
+            all|ios|android) ;;
+            *) echo "platform must be all, ios or android, got: $PLATFORM"; exit 1 ;;
+          esac
+        env:
+          PLATFORM: ${{ inputs.platform }}
+
+      - name: Download project
+        run: |
+          curl -L "${{ inputs.project_url }}" -o project.zip
+          unzip -q project.zip -d project
+
+      - name: Load Ferome environment variables
+        run: |
+          curl -f -sS "${{ inputs.env_url }}" -o "$RUNNER_TEMP/ferome_env.json"
+          node <<'FEROME_JS'
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const data = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ferome_env.json", "utf8"));
+          const variables = data.variables || [];
+
+          for (const variable of variables) {
+            if (!variable.secret) continue;
+            for (const line of String(variable.value).split(/\r?\n/)) {
+              if (line.trim()) console.log("::add-mask::" + line);
+            }
+          }
+
+          // Plain values as-is. Anything else in single quotes, or backticks if it has
+          // a single quote (dotenv takes both literally), or double quotes with escaped
+          // newlines for multi-line values.
+          function quote(value) {
+            if (/^[A-Za-z0-9_.\/:@+,=-]*$/.test(value)) return value;
+            if (!/[\r\n]/.test(value)) {
+              if (!value.includes("'")) return "'" + value + "'";
+              if (!value.includes("\x60")) return "\x60" + value + "\x60";
+            }
+            return '"' + value.replace(/"/g, '\\"').replace(/\r?\n/g, "\\n") + '"';
+          }
+
+          if (variables.length > 0) {
+            fs.writeFileSync("project/.env", variables.map((v) => v.key + "=" + quote(v.value)).join("\n") + "\n");
+          }
+
+          let exported = "FEROME_ENV_PROFILE=" + (data.profile || "") + "\n";
+          for (const variable of variables) {
+            const delimiter = "FEROME_EOF_" + crypto.randomBytes(8).toString("hex");
+            exported += variable.key + "<<" + delimiter + "\n" + variable.value + "\n" + delimiter + "\n";
+          }
+          fs.appendFileSync(process.env.GITHUB_ENV, exported);
+
+          console.log("Env profile: " + (data.profile || "none") + ", " + variables.length + " variable(s)");
+          FEROME_JS
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache node modules
+        uses: actions/cache@v4
+        with:
+          path: project/node_modules
+          key: ${{ runner.os }}-node-${{ hashFiles('project/package-lock.json', 'project/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
+
+      - name: Install dependencies
+        working-directory: project
+        run: npm ci || npm install
+
+      - name: Check expo-updates
+        working-directory: project
+        run: |
+          if [ ! -f node_modules/expo-updates/package.json ]; then
+            echo "expo-updates isn't installed. Run npx expo install expo-updates, then make a new build with ferome build: only builds made with it can receive updates."
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const json = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            json.expo ||= {};
+            json.expo.runtimeVersion ||= { policy: "appVersion" };
+            fs.writeFileSync("app.json", JSON.stringify(json, null, 2));
+          '
+
+      - name: Export update
+        working-directory: project
+        run: |
+          if [ "$PLATFORM" = "all" ]; then PLATFORMS="ios android"; else PLATFORMS="$PLATFORM"; fi
+          ARGS=""
+          for P in $PLATFORMS; do ARGS="$ARGS --platform $P"; done
+          npx expo export $ARGS --output-dir dist
+          npx expo config --json --type public > "$RUNNER_TEMP/expo_config.json"
+        env:
+          PLATFORM: ${{ inputs.platform }}
+
+      - name: Resolve runtime versions
+        working-directory: project
+        run: |
+          resolve_runtime_version() {
+            local platform="$1" out rv
+            out=$(npx expo-updates runtimeversion:resolve --platform "$platform" 2>/dev/null | tail -n 1) || out=""
+            rv=$(node -e 'try { const o = JSON.parse(process.argv[1]); if (typeof o.runtimeVersion === "string") console.log(o.runtimeVersion); } catch {}' "$out")
+            if [ -z "$rv" ]; then
+              rv=$(node -e '
+                const c = JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/expo_config.json", "utf8"));
+                const rv = (c[process.argv[1]] || {}).runtimeVersion || c.runtimeVersion;
+                if (typeof rv === "string") console.log(rv);
+                else if (rv && rv.policy === "appVersion" && c.version) console.log(c.version);
+              ' "$platform")
+            fi
+            if [ -z "$rv" ]; then
+              echo "Couldn't work out the $platform runtime version. Set expo.runtimeVersion in app.json, or update expo-updates." >&2
+              return 1
+            fi
+            echo "$rv"
+          }
+          for P in $(node -e 'console.log(Object.keys(require("./dist/metadata.json").fileMetadata).join(" "))'); do
+            RV=$(resolve_runtime_version "$P")
+            echo "$P runtime version: $RV"
+            echo "RUNTIME_VERSION_$(echo "$P" | tr a-z A-Z)=$RV" >> "$GITHUB_ENV"
+          done
+
+      - name: Publish update to Ferome
+        working-directory: project
+        run: |
+          cat > "$RUNNER_TEMP/ferome_upload.mjs" <<'FEROME_JS'
+          // Uploads an expo export directory to Ferome in one multipart request: every
+          // file as its own part named by its path under the directory, plus the runtime
+          // versions and the public Expo config. Uses only Node 18+ built-ins.
+          import fs from "node:fs";
+          import path from "node:path";
+
+          const [dir, url] = process.argv.slice(2);
+          const form = new FormData();
+          let count = 0;
+
+          function walk(current) {
+            for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+              const full = path.join(current, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else if (entry.isFile()) {
+                const rel = path.relative(dir, full).split(path.sep).join("/");
+                form.append(rel, new Blob([fs.readFileSync(full)]), path.basename(full));
+                count++;
+              }
+            }
+          }
+          walk(dir);
+
+          for (const [field, envName] of [
+            ["runtime_version_ios", "RUNTIME_VERSION_IOS"],
+            ["runtime_version_android", "RUNTIME_VERSION_ANDROID"],
+          ]) {
+            if (process.env[envName]) form.append(field, process.env[envName]);
+          }
+          if (process.env.EXPO_CONFIG_FILE && fs.existsSync(process.env.EXPO_CONFIG_FILE)) {
+            form.append("expo_config", fs.readFileSync(process.env.EXPO_CONFIG_FILE, "utf8"));
+          }
+
+          const res = await fetch(url, { method: "POST", body: form });
+          const text = await res.text();
+          if (!res.ok) {
+            console.error("Ferome rejected the update (" + res.status + "): " + text);
+            process.exit(1);
+          }
+          console.log("Uploaded " + count + " files.");
+          console.log(text);
+          FEROME_JS
+          node "$RUNNER_TEMP/ferome_upload.mjs" dist "${{ inputs.upload_url }}"
+        env:
+          EXPO_CONFIG_FILE: ${{ runner.temp }}/expo_config.json
+
+      - name: Notify Ferome failure
+        if: failure() || cancelled()
+        run: |
+          curl -sS -X POST "$CALLBACK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$(printf '{"status":"failed","run_id":"%s"}' "$GITHUB_RUN_ID")"
+        env:
+          CALLBACK_URL: ${{ inputs.callback_url }}
