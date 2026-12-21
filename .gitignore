@@ -148,3 +148,8 @@ vite.config.ts.timestamp-*
 expo-env.d.ts
 .expo/
 # @end expo-cli
+
+# Android upload keystore backups (ferome keystore export)
+*.keystore
+*.keystore.properties
+*.jks
